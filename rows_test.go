@@ -3,6 +3,8 @@ package tea
 import (
 	"bytes"
 	"fmt"
+	"image"
+	"image/color"
 	"io"
 	"math/rand/v2"
 	"reflect"
@@ -12,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"charm.land/cvt"
+	"github.com/charmbracelet/colorprofile"
 	uv "github.com/charmbracelet/ultraviolet"
 	"github.com/charmbracelet/x/ansi"
 )
@@ -96,9 +99,7 @@ func TestCursedRenderer_changedRows(t *testing.T) {
 }
 
 // TestCursedRenderer_changedRowsWritten: the rows a frame changed reach the
-// terminal, whether the frame is drawn whole or row by row. They are drawn
-// into the cells without the buffer tracking them, so the renderer diffs
-// them only because their lines are touched first.
+// terminal, and no others, whether all of them changed or a few.
 func TestCursedRenderer_changedRowsWritten(t *testing.T) {
 	t.Parallel()
 
@@ -112,10 +113,10 @@ func TestCursedRenderer_changedRowsWritten(t *testing.T) {
 		word    string
 		changed []int
 	}{
-		{"zero", []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}}, // the first frame, drawn whole
-		{"one", []int{0}}, // drawn whole again, its rows checked
-		{"two", []int{3}}, // drawn row by row
-		{"six", []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}}, // drawn whole
+		{"zero", []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}}, // the first frame
+		{"one", []int{0}},
+		{"two", []int{3}},
+		{"six", []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}},
 	} {
 		for _, y := range c.changed {
 			rows[y] = fmt.Sprintf("%s %d", c.word, y)
@@ -193,7 +194,7 @@ func BenchmarkCursedRenderer_changedRows(b *testing.B) {
 // the same frame drawn by a fresh renderer on a reset emulator. The frames are
 // those of a program with a header and a footer around a body that scrolls,
 // has a row edited or pinned in place, or is replaced, under either width
-// method. So rows move while frames are drawn row by row, and the terminal
+// method. So rows move while only the changed ones are drawn, and the terminal
 // renderer scrolls the screen rather than drawing them again when it can,
 // which also moves rows the frame left alone, such as a pinned one: every row
 // must still come out right.
@@ -237,9 +238,7 @@ func TestCursedRenderer_changedRowsOnScreen(t *testing.T) {
 		r.setWidthMethod(m)
 
 		top, pin, pinned, footer := 0, -1, "", "\x1b[7m status \x1b[m"
-		var rowByRow, scrolled int
 		for i := range 1000 {
-			moved := false
 			switch k := rng.IntN(10); {
 			case k < 5: // scroll, mostly by a few rows
 				n := rng.IntN(3) + 1
@@ -249,9 +248,7 @@ func TestCursedRenderer_changedRowsOnScreen(t *testing.T) {
 				if rng.IntN(2) == 0 {
 					n = -n
 				}
-				was := top
 				top = min(max(top+n, 0), len(doc)-body)
-				moved = top != was
 			case k < 7:
 				doc[top+rng.IntN(body)] = row(rng.IntN(4) == 0)
 			case k < 8: // pin a row in place while the others scroll, or let it go
@@ -274,16 +271,9 @@ func TestCursedRenderer_changedRowsOnScreen(t *testing.T) {
 			}
 			v := NewView(strings.Join(append(rows, footer), "\n"))
 			v.AltScreen = true
-			checked := r.checked
 			r.render(v)
 			if _, err := r.flush(false); err != nil {
 				t.Fatal(err)
-			}
-			if checked && r.checked {
-				rowByRow++
-				if moved {
-					scrolled++
-				}
 			}
 
 			if _, err := io.WriteString(want, ansi.ResetInitialState); err != nil {
@@ -305,11 +295,130 @@ func TestCursedRenderer_changedRowsOnScreen(t *testing.T) {
 				}
 			}
 		}
-		// Make sure the frames exercised what they are here for.
-		if rowByRow < 300 || scrolled < 100 {
-			t.Fatalf("method %d: %d frames drawn row by row, %d of them scrolled", m, rowByRow, scrolled)
-		}
 	}
+}
+
+// rowPieces are what FuzzCursedRenderer_keptRows builds rows of: text and
+// sequences that close, and ones that leave something open for the row below.
+var rowPieces = []string{
+	"plain ", "x", "    ", "\x1b[1mbold\x1b[m ", "\x1b[38;5;196mred\x1b[0m", "世界", "\x1b]8;;https://x.y\x07link\x1b]8;;\x07",
+	"😀", "e\u0301", "\x1b[48;2;10;20;30m bg \x1b[m", "────────", "│", "\x1b[m", "\x1b]8;;\x07",
+	"\x1b[0;38;2;97;97;97m dim", "\x1b[7mopen", "\x1b]8;;https://x.y\x07open", "\x1b[1", "\x1b]0;title", "\u0301",
+}
+
+// FuzzCursedRenderer_keptRows reads its input as a program that scrolls, edits,
+// blanks, repeats and brings back rows, shows an image, switches the width
+// method, and resizes the alt screen or draws inline frames taller than the
+// screen. The renderer keeps the rows it has drawn: every frame has to leave the
+// same on a terminal as one that a renderer with nothing kept draws on an empty
+// terminal.
+func FuzzCursedRenderer_keptRows(f *testing.F) {
+	rng := rand.New(rand.NewPCG(1, 2))
+	for n := range 60 {
+		data := make([]byte, 20+4*n)
+		for i := range data {
+			data[i] = byte(rng.UintN(256))
+		}
+		f.Add(data)
+	}
+
+	img := image.NewNRGBA(image.Rect(0, 0, 2, 2))
+	img.Set(0, 0, color.NRGBA{R: 200, A: 255})
+	img.Set(1, 1, color.NRGBA{G: 90, A: 128})
+
+	f.Fuzz(func(t *testing.T, data []byte) {
+		arg := func(n int) int { // the next byte, below n
+			if len(data) == 0 {
+				return 0
+			}
+			b := data[0]
+			data = data[1:]
+			return int(b) % n
+		}
+
+		alt := arg(4) > 0
+		w, h := 24, 8
+		term, want := newTestEmulator(w, h), newTestEmulator(w, h)
+		defer func() { _, _ = term.Close(), want.Close() }()
+		method := ansi.WcWidth
+		start := func(term io.Writer) *cursedRenderer {
+			r := newCursedRenderer(term, []string{"TERM=xterm-256color"}, w, h)
+			r.setColorProfile(colorprofile.TrueColor)
+			r.setImageCaps(imageCaps{protocol: ImageProtocolHalfBlocks})
+			r.start()
+			r.setWidthMethod(method)
+			return r
+		}
+		kept := start(term)
+
+		rows, before := make([]string, h), []string{"\x1b[1mbefore\x1b[m"}
+		var images []Image
+		for range 60 {
+			if len(data) == 0 {
+				break
+			}
+
+			a := arg(h)
+			b := a + 1 + arg(h-a)
+			switch arg(10) {
+			case 0: // scroll some rows up
+				rows = slices.Concat(rows[:a], rows[a+1:b], []string{rowPieces[arg(len(rowPieces))]}, rows[b:])
+			case 1: // scroll them down
+				rows = slices.Concat(rows[:a], []string{rowPieces[arg(len(rowPieces))]}, rows[a:b-1], rows[b:])
+			case 2: // blank them
+				clear(rows[a:b])
+			case 3: // make them one row
+				for y := a + 1; y < b; y++ {
+					rows[y] = rows[a]
+				}
+			case 4: // bring back an earlier frame, whatever its height
+				rows, before = slices.Clone(before), slices.Clone(rows)
+			case 5: // show an image, or none
+				images = nil
+				if a > 0 {
+					images = []Image{{Image: img, X: a, Y: a / 2, Width: b, Height: 2}}
+				}
+			case 6:
+				if !alt { // a resized terminal moves the frame, so make that taller than the screen, or not
+					rows = append(rows[:h:h], slices.Repeat([]string{"\x1b[4mtail\x1b[m"}, arg(4))...)
+					break
+				}
+				w, h = 4+arg(28), 2+arg(8)
+				term.Resize(w, h)
+				want.Resize(w, h)
+				kept.resize(w, h)
+			case 7:
+				method = ansi.Method(arg(2))
+				kept.setWidthMethod(method)
+			default: // edit one
+				var row strings.Builder
+				for range arg(6) {
+					row.WriteString(rowPieces[arg(len(rowPieces))])
+				}
+				rows[min(a, len(rows)-1)] = row.String()
+			}
+			rows = append(rows, make([]string, max(h-len(rows), 0))...)
+
+			v := NewView(strings.Join(rows, "\n"))
+			v.AltScreen, v.Images = alt, images
+			if _, err := io.WriteString(want, ansi.ResetInitialState); err != nil {
+				t.Fatal(err)
+			}
+			for _, r := range []*cursedRenderer{kept, start(want)} {
+				r.render(v)
+				if _, err := r.flush(false); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for y := range h {
+				for x := range w {
+					if got, exp := emulatorCell(term, x, y), emulatorCell(want, x, y); !got.Equal(&exp) {
+						t.Fatalf("cell %d,%d is %+v, want %+v\nframe %q\n got %q\nwant %q", x, y, got, exp, rows, emulatorRow(term, y), emulatorRow(want, y))
+					}
+				}
+			}
+		}
+	})
 }
 
 // newTestEmulator returns a terminal emulator of the given size whose replies

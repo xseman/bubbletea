@@ -449,17 +449,6 @@ func (s *cursedRenderer) drawImagesOver(gone []*screenImage, erased bool) {
 	}
 }
 
-// imageCellRows returns the rows the images of the last frame covered.
-func (s *cursedRenderer) imageCellRows() map[int]bool {
-	rows := make(map[int]bool)
-	for _, e := range s.images {
-		for y := e.vis.Min.Y; y < e.vis.Max.Y; y++ {
-			rows[y] = true
-		}
-	}
-	return rows
-}
-
 // clearImages removes all images from the screen and forgets them. It's used
 // when the renderer closes, before another program gets the terminal.
 func (s *cursedRenderer) clearImages() {

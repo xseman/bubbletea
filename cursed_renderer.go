@@ -44,13 +44,6 @@ type cursedRenderer struct {
 	keysOwed      bool   // modifyOtherKeys is turned back on with the next frame
 	onQuery       func() // called when a terminal query is written, see [Program.noteQuery]
 
-	// rows are the last alt screen frame's lines, and checked reports that
-	// each one is independent ([uv.IndependentLine]): drawn on its own then,
-	// a row comes out as it does in the whole frame, so only the rows that
-	// changed are drawn again.
-	rows     []string
-	checked  bool
-	failed   int            // the row that failed the check, -1 for none
 	imgCaps  imageCaps      // how images are drawn
 	images   []*screenImage // the images of the last frame
 	imgDirty bool           // images must be drawn again, e.g. their caps changed
@@ -69,7 +62,6 @@ func newCursedRenderer(w io.Writer, env []string, width, height int) (s *cursedR
 	s.resumeToken = uv.Environ(env).Getenv(ansi.ProgramResumeTokenEnv)
 	s.width, s.height = width, height // This needs to happen before [cursedRenderer.reset].
 	s.cellbuf = uv.NewScreenBuffer(s.width, s.height)
-	s.failed = -1
 	s.imgCaps = imageCaps{cellW: defaultCellWidth, cellH: defaultCellHeight}
 	s.kittyHi = kittyImageBase()
 	reset(s)
@@ -384,7 +376,6 @@ func (s *cursedRenderer) flushLocked(closing bool) (bool, error) {
 		frameArea.Max.Y = 0
 	}
 
-	content := uv.NewStyledString(view.Content)
 	if !view.AltScreen {
 		// We need to resizes the screen based on the frame height and
 		// terminal width. This is because the frame height can change based on
@@ -392,7 +383,7 @@ func (s *cursedRenderer) flushLocked(closing bool) (bool, error) {
 		// of items, the height of the frame will be the number of items in the
 		// list. This is different from the alt screen buffer, which has a
 		// fixed height and width.
-		frameHeight := content.Height()
+		frameHeight := uv.NewStyledString(view.Content).Height()
 		if frameHeight != frameArea.Dy() {
 			frameArea.Max.Y = frameHeight
 		}
@@ -428,8 +419,7 @@ func (s *cursedRenderer) flushLocked(closing bool) (bool, error) {
 	s.starting = false
 	s.pendingErase = false
 
-	resized := frameArea != s.cellbuf.Bounds()
-	if resized {
+	if frameArea != s.cellbuf.Bounds() {
 		s.scr.Erase() // Force a full redraw to avoid artifacts.
 
 		// We need to reset the touched lines buffer to match the new height.
@@ -442,68 +432,16 @@ func (s *cursedRenderer) flushLocked(closing bool) (bool, error) {
 		s.cellbuf.Resize(frameArea.Dx(), frameArea.Dy())
 	}
 
-	// Rows the last frame's images covered hold image cells, not text, so
-	// they are drawn again even when their text didn't change.
-	imageCellRows := s.imageCellRows()
-
-	// A frame of independent rows over one of the same shape draws only the
-	// rows that changed: the others are in the buffer already, untouched, so
-	// the renderer does not diff them either. A frame more than nine in ten
-	// of whose rows changed, such as a scroll, is drawn whole, unchecked:
-	// checking a row costs up to a tenth of drawing and diffing one, so the
-	// few rows kept would not pay for checking the others.
-	var rows []string
-	var checked bool
-	failed := -1
-	if view.AltScreen && !closing {
-		rows = strings.Split(view.Content, "\n")
-		switch f := s.failed; {
-		case changedRows(rows, s.rows)*10 > len(rows)*9:
-		case f >= 0 && rows[f] == s.rows[f]: // it fails again
-			failed = f
-		default:
-			checked = true
-			for y, row := range rows {
-				if (!s.checked || row != s.rows[y]) && !uv.IndependentLine(s.cellbuf.Method, row, y == len(rows)-1) {
-					checked, failed = false, y
-					break
-				}
-			}
-		}
-	}
-
-	// The rows kept must have been drawn from checked rows too: a frame drawn
-	// whole and unchecked may have carried something from one row into the
-	// next, which drawing a row apart would not undo.
-	//
-	// Either way, every line drawn is touched whole first, so the renderer
-	// diffs it whole: it is drawn into the cells alone, since comparing each
-	// cell with the one it replaces, as the screen buffer does, would decide
-	// nothing.
-	cells := &untrackedCells{s.cellbuf.Buffer, s.cellbuf.Method}
-	if checked && s.checked && !resized && len(rows) == len(s.rows) && len(rows) <= s.cellbuf.Height() {
-		w := s.cellbuf.Width()
-		for y, row := range rows {
-			if row != s.rows[y] || imageCellRows[y] {
-				s.cellbuf.TouchLine(0, y, w)
-				uv.NewStyledString(row).Draw(cells, uv.Rect(0, y, w, 1))
-			}
-		}
-	} else {
-		// Clear our screen buffer before copying the new frame into it to
-		// ensure we erase any old content.
-		s.cellbuf.Clear()
-		content.Draw(cells, s.cellbuf.Bounds())
-	}
-
-	s.rows, s.checked, s.failed = rows, checked, failed
-
 	// If the frame height is greater than the screen height, we drop the
 	// lines from the top of the buffer.
 	var top int
 	if frameHeight := frameArea.Dy(); frameHeight > s.height {
 		top = frameHeight - s.height
+		s.cellbuf.Clear()
+		uv.NewStyledString(view.Content).Draw(s.cellbuf, s.cellbuf.Bounds())
 		s.cellbuf.Lines = s.cellbuf.Lines[top:]
+	} else {
+		s.scr.DrawString(s.cellbuf, view.Content)
 	}
 	goneImages := s.layoutImages(view.Images, top)
 
@@ -832,7 +770,10 @@ func (s *cursedRenderer) flushLocked(closing bool) (bool, error) {
 		}
 	}
 
-	s.lastView = &view
+	if s.lastView == nil {
+		s.lastView = new(View)
+	}
+	*s.lastView = view // not &view, which would allocate one even for a flush with nothing to do
 	s.imgDirty = false
 
 	return true, nil
@@ -992,7 +933,6 @@ func (s *cursedRenderer) setWidthMethod(method ansi.Method) {
 		_, _ = s.scr.WriteString(ansi.ResetModeUnicodeCore)
 	}
 	s.cellbuf.Method = method
-	s.checked, s.failed = false, -1 // the rows measure differently: check them again
 	s.mu.Unlock()
 }
 
@@ -1287,32 +1227,4 @@ func keyboardEnhancementsFlags(ke KeyboardEnhancements) int {
 		flags |= ansi.KittyReportAssociatedKeys
 	}
 	return flags
-}
-
-// changedRows is how many of rows differ from was, row for row: all of them
-// when the frame changed shape.
-func changedRows(rows, was []string) int {
-	if len(rows) != len(was) {
-		return len(rows)
-	}
-	n := 0
-	for y := range rows {
-		if rows[y] != was[y] {
-			n++
-		}
-	}
-	return n
-}
-
-// untrackedCells is a cell buffer as a [uv.Screen], without the change
-// tracking of a [uv.RenderBuffer]: what is drawn into it is not compared with
-// what it replaces, and no line is touched.
-type untrackedCells struct {
-	*uv.Buffer
-	method ansi.Method
-}
-
-// WidthMethod returns the width method used to measure the cells.
-func (c *untrackedCells) WidthMethod() uv.WidthMethod {
-	return c.method
 }
