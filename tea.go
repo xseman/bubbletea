@@ -1743,8 +1743,6 @@ func (p *Program) Printf(template string, args ...any) {
 // startRenderer starts the renderer.
 func (p *Program) startRenderer() {
 	framerate := time.Second / time.Duration(p.fps)
-	// Stop ticking after about half a second of frames with nothing to draw.
-	idleFrames := max(p.fps/2, 1)
 
 	// Each run of the renderer gets its own ticker, so a goroutine that is
 	// still exiting can't stop the ticker of the next one.
@@ -1760,7 +1758,6 @@ func (p *Program) startRenderer() {
 		defer ticker.Stop()
 
 		var (
-			idle   int  // consecutive frames with nothing to draw
 			parked bool // whether the ticker is stopped
 			// When the last frame was drawn, or a wake last flushed. The
 			// renderer starts as if it had just drawn one, so the first
@@ -1804,10 +1801,11 @@ func (p *Program) startRenderer() {
 				return
 			}
 			if drew {
-				idle, drawn = 0, now
-			} else if idle++; idle >= idleFrames {
-				// Nothing is changing. Stop waking up every frame until
-				// there is something to draw, see [Program.wakeRenderer].
+				drawn = now
+			} else {
+				// Nothing changed for a frame. Stop waking up every frame
+				// until there is something to draw, see
+				// [Program.wakeRenderer].
 				ticker.Stop()
 				parked = true
 			}
